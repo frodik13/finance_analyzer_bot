@@ -154,3 +154,12 @@ pub fn manage(db: &Connection, action: Action<'_>) -> Result<String> {
     };
     Ok(format!("Категория #{id} · {}", label(db, Some(id))?))
 }
+
+pub fn remember(db: &Connection, title: &str, category: Option<i64>) -> Result<()> {
+    db.execute(
+        "INSERT INTO category_rules (title_key, category_id) VALUES (?1, ?2)
+         ON CONFLICT(title_key) DO UPDATE SET category_id = excluded.category_id",
+        (normalize(title), category),
+    )?;
+    Ok(())
+}

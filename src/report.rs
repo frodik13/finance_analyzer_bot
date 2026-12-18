@@ -47,9 +47,11 @@ pub struct Summary {
 pub fn summarize(db: &Connection, period: Period, detailed: bool) -> Result<Summary> {
     // SQLite SUM overflows when several individually valid i64 amounts are added.
     let mut statement = db.prepare(
-        "SELECT e.kopecks, CASE WHEN ?3 THEN e.category_id ELSE c.root_id END,
-                coalesce(CASE WHEN ?3 THEN c.path ELSE c.root_name END, ?4)
-         FROM expenses e LEFT JOIN category_paths c ON c.id = e.category_id
+        "SELECT coalesce(i.kopecks, e.kopecks), CASE WHEN ?3 THEN c.id ELSE c.root_id END,
+                coalesce(CASE WHEN ?3 THEN c.path ELSE c.root_name END, ?4),
+                i.line IS NULL OR i.line = 1
+         FROM expenses e LEFT JOIN receipt_items i ON i.expense_id = e.id
+         LEFT JOIN category_paths c ON c.id = CASE WHEN i.line IS NULL THEN e.category_id ELSE i.category_id END
          WHERE e.spent_on BETWEEN ?1 AND ?2",
     )?;
     let mut data = statement.query((
@@ -70,7 +72,7 @@ pub fn summarize(db: &Connection, period: Period, detailed: bool) -> Result<Summ
             }
         }
         total += amount;
-        count += 1;
+        count += u64::from(row.get::<_, bool>(3)?);
     }
     let mut rows: Vec<_> = amounts.into_values().collect();
     rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

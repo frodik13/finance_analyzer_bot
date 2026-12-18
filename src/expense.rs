@@ -1,4 +1,7 @@
-use crate::category;
+use crate::{
+    category,
+    receipt::{Duplicate, Receipt},
+};
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, Result, Row, TransactionBehavior};
 
@@ -10,7 +13,7 @@ pub struct Entry {
     pub category: Option<i64>,
 }
 
-fn kopecks(input: &str) -> Option<i64> {
+pub(crate) fn kopecks(input: &str) -> Option<i64> {
     let (rubles, fraction) = input.split_once([',', '.']).unwrap_or((input, "00"));
     if rubles.is_empty() || !rubles.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -29,7 +32,7 @@ fn kopecks(input: &str) -> Option<i64> {
 }
 
 // Recognize grouped thousands only when the trailing groups have three digits.
-fn title_and_amount(body: &str) -> Option<(&str, i64)> {
+pub(crate) fn title_and_amount(body: &str) -> Option<(&str, i64)> {
     let (mut title, amount) = body.rsplit_once(char::is_whitespace)?;
     title = title.trim_end();
     let mut group_len = amount.split([',', '.']).next()?.len();
@@ -82,7 +85,7 @@ impl Entry {
         })
     }
 
-    fn read(row: &Row<'_>) -> Result<Self> {
+    pub(crate) fn read(row: &Row<'_>) -> Result<Self> {
         Ok(Self {
             title: row.get("title")?,
             kopecks: row.get("kopecks")?,
@@ -111,11 +114,12 @@ pub struct Draft {
     pub deleting: bool,
     pub remember: bool,
     pub entry: Entry,
+    pub receipt: Option<Receipt>,
 }
 
 pub fn draft(db: &Connection, author: i64) -> Result<Option<Draft>> {
     db.query_row(
-        "SELECT token, target_id, deleting, spent_on, title, kopecks, category_id, remember
+        "SELECT token, target_id, deleting, spent_on, title, kopecks, category_id, remember, receipt
          FROM drafts WHERE author_id = ?1",
         [author],
         |row| {
@@ -125,6 +129,8 @@ pub fn draft(db: &Connection, author: i64) -> Result<Option<Draft>> {
                 deleting: row.get(2)?,
                 remember: row.get("remember")?,
                 entry: Entry::read(row)?,
+                receipt: row.get::<_,Option<String>>("receipt")?.map(|json|serde_json::from_str(&json)
+                    .map_err(|e|rusqlite::Error::FromSqlConversionFailure(8,rusqlite::types::Type::Text,Box::new(e)))).transpose()?,
             })
         },
     )
@@ -133,6 +139,8 @@ pub fn draft(db: &Connection, author: i64) -> Result<Option<Draft>> {
 
 pub enum Change<'a> {
     Add(Entry),
+    Receipt(Entry, Receipt),
+    Item(&'a str),
     EditDraft(&'a str),
     Edit(i64, &'a str),
     Delete(i64),
@@ -141,6 +149,9 @@ pub enum Change<'a> {
 
 pub enum Outcome {
     Pending(Draft),
+    Item(Draft, usize),
+    InvalidItem,
+    Existing(i64),
     Busy(Draft),
     Invalid,
     Unavailable,
@@ -185,20 +196,34 @@ fn prepare(db: &Connection, author: i64, change: Change<'_>) -> Result<Outcome> 
         );
     }
     match (change, draft(db, author)?) {
-        (Change::EditDraft(text), Some(current)) if !current.deleting => edit(
-            db,
-            author,
-            current.target,
-            current.entry,
-            text,
-            current.remember,
-        ),
+        (Change::Item(args), Some(mut current)) if !current.deleting => {
+            let Some(receipt) = &mut current.receipt else {
+                return Ok(Outcome::InvalidItem);
+            };
+            let Some(index) = receipt.edit_item(db, args)? else {
+                return Ok(Outcome::InvalidItem);
+            };
+            write_draft(db, author, &mut current)?;
+            Ok(Outcome::Item(current, index))
+        }
+        (Change::EditDraft(text), Some(current)) if !current.deleting => {
+            edit(db, author, current, text)
+        }
         (_, Some(current)) => Ok(Outcome::Busy(current)),
         (Change::Add(mut entry), None) => {
             entry.category = category::suggest(db, &entry.title)?;
-            pending(db, author, None, false, entry, false)
+            pending(db, author, Draft::new(entry, None, None, false))
         }
-        (Change::EditDraft(_) | Change::Cancel, None) => Ok(Outcome::NoDraft),
+        (Change::Receipt(entry, mut receipt), None) => {
+            if let Some(Duplicate::Exact(id)) = receipt.duplicate(db, &entry, None)? {
+                return Ok(Outcome::Existing(id));
+            }
+            for item in &mut receipt.items {
+                item.category = category::suggest(db, &item.title)?;
+            }
+            pending(db, author, Draft::new(entry, Some(receipt), None, false))
+        }
+        (Change::Item(_) | Change::EditDraft(_) | Change::Cancel, None) => Ok(Outcome::NoDraft),
         (action @ (Change::Edit(id, _) | Change::Delete(id)), None) => {
             let Some(old) = db
                 .query_row(
@@ -211,67 +236,81 @@ fn prepare(db: &Connection, author: i64, change: Change<'_>) -> Result<Outcome> 
             else {
                 return Ok(Outcome::Unavailable);
             };
+            let draft = Draft::new(
+                old,
+                Receipt::load(db, id)?,
+                Some(id),
+                matches!(action, Change::Delete(_)),
+            );
             match action {
-                Change::Edit(_, "") => pending(db, author, Some(id), false, old, false),
-                Change::Edit(_, text) => edit(db, author, Some(id), old, text, false),
-                _ => pending(db, author, Some(id), true, old, false),
+                Change::Edit(_, text) if !text.is_empty() => edit(db, author, draft, text),
+                _ => pending(db, author, draft),
             }
         }
     }
 }
 
-fn edit(
-    db: &Connection,
-    author: i64,
-    target: Option<i64>,
-    old: Entry,
-    text: &str,
-    remember: bool,
-) -> Result<Outcome> {
+impl Draft {
+    fn new(entry: Entry, receipt: Option<Receipt>, target: Option<i64>, deleting: bool) -> Self {
+        Self {
+            token: String::new(),
+            entry,
+            receipt,
+            target,
+            deleting,
+            remember: false,
+        }
+    }
+}
+
+fn edit(db: &Connection, author: i64, mut current: Draft, text: &str) -> Result<Outcome> {
+    let old = &current.entry;
     let Some(mut entry) = Entry::parse(text, &old.date) else {
         return Ok(Outcome::Invalid);
     };
     let same_title = category::normalize(&old.title) == category::normalize(&entry.title);
-    entry.category = if same_title {
+    entry.category = if same_title || current.receipt.is_some() {
         old.category
     } else {
         category::suggest(db, &entry.title)?
     };
-    pending(db, author, target, false, entry, same_title && remember)
+    current.entry = entry;
+    current.remember &= same_title;
+    pending(db, author, current)
 }
 
-fn pending(
-    db: &Connection,
-    author: i64,
-    target: Option<i64>,
-    deleting: bool,
-    entry: Entry,
-    remember: bool,
-) -> Result<Outcome> {
+fn pending(db: &Connection, author: i64, mut draft: Draft) -> Result<Outcome> {
+    write_draft(db, author, &mut draft)?;
+    Ok(Outcome::Pending(draft))
+}
+
+fn write_draft(db: &Connection, author: i64, draft: &mut Draft) -> Result<()> {
+    let entry = &draft.entry;
+    let receipt = draft
+        .receipt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     // A replacement gets a fresh token, invalidating all earlier keyboards.
-    let token = db.query_row(
-        "INSERT INTO drafts (author_id, target_id, deleting, title, kopecks, spent_on, category_id, remember)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    draft.token = db.query_row(
+        "INSERT INTO drafts (author_id, target_id, deleting, title, kopecks, spent_on, category_id, remember,receipt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(author_id) DO UPDATE SET token = excluded.token, target_id = excluded.target_id,
          deleting = excluded.deleting, title = excluded.title, kopecks = excluded.kopecks,
-         spent_on = excluded.spent_on, category_id = excluded.category_id, remember = excluded.remember
+         spent_on = excluded.spent_on, category_id = excluded.category_id, remember = excluded.remember, receipt=excluded.receipt
          RETURNING token",
-        (author, target, deleting, &entry.title, entry.kopecks, &entry.date, entry.category, remember),
+        (author, draft.target, draft.deleting, &entry.title, entry.kopecks, &entry.date, entry.category, draft.remember,receipt),
         |row| row.get(0),
     )?;
-    Ok(Outcome::Pending(Draft {
-        token,
-        target,
-        deleting,
-        entry,
-        remember,
-    }))
+    Ok(())
 }
 
 pub enum Decision {
     Pick(Option<i64>),
     Remember,
     Save,
+    ConfirmSimilar(i64),
     Delete,
     Cancel,
     Hint,
@@ -280,6 +319,8 @@ pub enum Decision {
 pub enum ResultState {
     Updated(Draft),
     Saved(i64, Entry),
+    SavedReceipt(i64, Entry),
+    Existing(i64),
     Deleted(i64),
     Cancelled,
     Hint,
@@ -300,7 +341,7 @@ pub fn decide(
         return Ok(ResultState::Hint);
     }
     if matches!(decision, Decision::Pick(_) | Decision::Remember) {
-        if current.deleting {
+        if current.deleting || current.receipt.is_some() {
             return Ok(ResultState::Stale);
         }
         let mut current = current;
@@ -327,15 +368,24 @@ pub fn decide(
         tx.commit()?;
         return Ok(ResultState::Updated(current));
     }
-    if matches!(decision, Decision::Save) && current.remember && !current.deleting {
-        tx.execute(
-            "INSERT INTO category_rules (title_key, category_id) VALUES (?1, ?2)
-             ON CONFLICT(title_key) DO UPDATE SET category_id = excluded.category_id",
-            (
-                category::normalize(&current.entry.title),
-                current.entry.category,
-            ),
-        )?;
+    if matches!(decision, Decision::Save | Decision::ConfirmSimilar(_)) && !current.deleting {
+        if let Some(receipt) = &current.receipt {
+            if receipt.difference(&current.entry) != 0 || receipt.items.is_empty() {
+                return Ok(ResultState::Updated(current));
+            }
+            match receipt.duplicate(&tx, &current.entry, current.target)? {
+                Some(Duplicate::Exact(id)) => return Ok(ResultState::Existing(id)),
+                Some(Duplicate::Possible(id)) if !matches!(decision, Decision::ConfirmSimilar(n) if n==id) =>
+                {
+                    return Ok(ResultState::Updated(current));
+                }
+                _ => {}
+            }
+        } else if matches!(decision, Decision::ConfirmSimilar(_)) {
+            return Ok(ResultState::Stale);
+        } else if current.remember {
+            category::remember(&tx, &current.entry.title, current.entry.category)?;
+        }
     }
     tx.execute(
         "DELETE FROM drafts WHERE author_id = ?1 AND token = ?2",
@@ -354,7 +404,7 @@ pub fn decide(
             }
             ResultState::Deleted(id)
         }
-        (Decision::Save, false, Some(id)) => {
+        (Decision::Save | Decision::ConfirmSimilar(_), false, Some(id)) => {
             if tx.execute(
                 "UPDATE expenses SET title = ?1, kopecks = ?2, spent_on = ?3, category_id = ?4
                  WHERE id = ?5 AND author_id = ?6",
@@ -372,7 +422,7 @@ pub fn decide(
             }
             ResultState::Saved(id, entry)
         }
-        (Decision::Save, false, None) => {
+        (Decision::Save | Decision::ConfirmSimilar(_), false, None) => {
             tx.execute(
                 "INSERT INTO expenses (author_id,title,kopecks,spent_on,category_id) VALUES (?1, ?2, ?3, ?4, ?5)",
                 (author, &entry.title, entry.kopecks, &entry.date, entry.category),
@@ -380,6 +430,13 @@ pub fn decide(
             ResultState::Saved(tx.last_insert_rowid(), entry)
         }
         _ => return Ok(ResultState::Stale),
+    };
+    let result = match (result, current.receipt) {
+        (ResultState::Saved(id, entry), Some(receipt)) => {
+            receipt.save(&tx, id, &entry)?;
+            ResultState::SavedReceipt(id, entry)
+        }
+        (other, _) => other,
     };
     tx.commit()?;
     Ok(result)
@@ -390,7 +447,7 @@ pub const PAGE_SIZE: i64 = 10;
 pub fn history(db: &Connection, page: u32) -> Result<Vec<(i64, Entry, String)>> {
     let offset = i64::from(page.saturating_sub(1)) * PAGE_SIZE;
     db.prepare(
-        "SELECT e.id, e.title, e.kopecks, e.spent_on, e.category_id, coalesce(c.path, ?3)
+        "SELECT e.id, e.title, e.kopecks, e.spent_on, e.category_id, CASE WHEN e.receipt_source IS NULL THEN coalesce(c.path, ?3) ELSE 'Чек · /receipt #' || e.id END
          FROM expenses e LEFT JOIN category_paths c ON e.category_id = c.id
          ORDER BY e.spent_on DESC, e.id DESC LIMIT ?1 OFFSET ?2",
     )?
@@ -465,6 +522,8 @@ mod tests {
         db.execute_batch(include_str!("../migrations/002_expenses.sql"))
             .unwrap();
         db.execute_batch(include_str!("../migrations/003_categories.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../migrations/004_receipts.sql"))
             .unwrap();
         db
     }

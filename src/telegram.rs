@@ -1,5 +1,7 @@
 mod catalog;
 mod manual;
+mod pdf;
+mod receipts;
 mod summary;
 
 use std::{thread, time::Duration};
@@ -32,6 +34,8 @@ struct Message {
     from: Option<User>,
     sender_chat: Option<IgnoredAny>,
     text: Option<String>,
+    caption: Option<String>,
+    document: Option<pdf::Document>,
     migrate_to_chat_id: Option<i64>,
     migrate_from_chat_id: Option<i64>,
     message_thread_id: Option<i64>,
@@ -241,6 +245,7 @@ fn handle(
     bot: &BotInfo,
     update: &Update,
     is_member: impl FnOnce(i64, i64) -> Result<bool, Failure>,
+    download: impl FnOnce(&pdf::Document) -> Result<Vec<u8>, &'static str>,
 ) -> Result<Option<Reply>, Failure> {
     if let Some(change) = &update.my_chat_member {
         let chat = &change.chat;
@@ -309,7 +314,7 @@ fn handle(
         .and_then(|seconds| Timestamp::new(seconds, 0).ok())
         .unwrap_or_else(Timestamp::now);
     let date = zone.to_datetime(sent).date();
-    let Some(command) = manual::parse(msg, bot, private, date) else {
+    let Some(mut command) = manual::parse(msg, bot, private, date) else {
         return Ok(None);
     };
     if !private && !is_member(chat.id, user.id)? {
@@ -334,7 +339,7 @@ fn handle(
             format!("/add@{} Такси 350", bot.username)
         };
         reply.text = format!(
-            "{title} · {date}\n\nДобавить расход — {example}\nПроверьте сумму и категорию. Чтобы применять выбор в будущем, нажмите «Запомнить», затем «Сохранить».\n\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/categories — категории бюджета\n/rules — сохранённые правила\n/report — отчёт за период\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
+            "{title} · {date}\n\nДобавить расход — {example}\nПроверьте сумму и категорию. Чтобы применять выбор в будущем, нажмите «Запомнить», затем «Сохранить».\n\n/receipt — добавить чек текстом или PDF\n/item — исправить товар в чеке\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/categories — категории бюджета\n/rules — сохранённые правила\n/report — отчёт за период\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
         );
     } else {
         let Some(message) = msg.message_id.filter(|id| *id > 0) else {
@@ -345,6 +350,28 @@ fn handle(
             message,
             author: user.id,
         };
+        if let manual::Command::Pdf(document, day) = command {
+            let handled: bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM handled_messages WHERE chat_id=?1 AND message_id=?2)",
+                (chat.id,message), |row|row.get(0)
+            ).map_err(|_|Failure::Storage)?;
+            if handled {
+                return Ok(None);
+            }
+            command = if crate::expense::draft(&db, user.id)
+                .map_err(|_| Failure::Storage)?
+                .is_some()
+            {
+                manual::Command::Invalid(
+                    "Сначала завершите /draft или отправьте /cancel. PDF не загружен.",
+                )
+            } else {
+                match download(document).and_then(|bytes| pdf::extract(&bytes)) {
+                    Ok(text) => receipts::parse(&text, "PDF", day),
+                    Err(reason) => manual::Command::Invalid(reason),
+                }
+            };
+        }
         manual::render(&mut db, command, source, &mut reply).map_err(|_| Failure::Storage)?;
     }
     Ok(Some(reply))
@@ -379,9 +406,14 @@ pub fn poll(config: Config, store: &mut Store) -> Result<(), &'static str> {
             let result = if let Some(query) = &update.callback_query {
                 telegram.callback(store, &bot, query)
             } else {
-                handle(store, &config.zone, &bot, &update, |chat, user| {
-                    telegram.member(chat, user)
-                })
+                handle(
+                    store,
+                    &config.zone,
+                    &bot,
+                    &update,
+                    |chat, user| telegram.member(chat, user),
+                    |document| telegram.download(document),
+                )
                 .and_then(|reply| reply.map_or(Ok(()), |reply| telegram.send(reply)))
             };
             match result {
@@ -405,8 +437,13 @@ pub fn poll(config: Config, store: &mut Store) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     mod analytics;
+    mod checks;
     use super::*;
     use crate::db::tests::TestDir;
+
+    fn no_download(_: &pdf::Document) -> Result<Vec<u8>, &'static str> {
+        panic!("unexpected download")
+    }
 
     fn bot() -> BotInfo {
         BotInfo {
@@ -428,7 +465,15 @@ mod tests {
 
     fn reply(store: &mut Store, update: &Value) -> Option<Reply> {
         let update = Update::deserialize(update).unwrap();
-        handle(store, &TimeZone::UTC, &bot(), &update, |_, _| Ok(true)).unwrap()
+        handle(
+            store,
+            &TimeZone::UTC,
+            &bot(),
+            &update,
+            |_, _| Ok(true),
+            no_download,
+        )
+        .unwrap()
     }
 
     fn change(old: &str, new: &str) -> Value {
@@ -452,10 +497,17 @@ mod tests {
             update["message"]["message_thread_id"] = json!(17);
             update["message"]["is_topic_message"] = json!(true);
             let update = Update::deserialize(update).unwrap();
-            let response = handle(&mut store, &TimeZone::UTC, &bot(), &update, |c, u| {
-                assert_eq!((c, u), (-1, user));
-                Ok(true)
-            })
+            let response = handle(
+                &mut store,
+                &TimeZone::UTC,
+                &bot(),
+                &update,
+                |c, u| {
+                    assert_eq!((c, u), (-1, user));
+                    Ok(true)
+                },
+                no_download,
+            )
             .unwrap()
             .unwrap();
             assert_eq!(response.chat_id, -1);
@@ -488,7 +540,14 @@ mod tests {
         let mut update = incoming(-1, "group", 1, "/start");
         let command = Update::deserialize(&update).unwrap();
         for verdict in [Ok(false), Err(Failure::Temporary)] {
-            let result = handle(&mut store, &TimeZone::UTC, &bot(), &command, |_, _| verdict);
+            let result = handle(
+                &mut store,
+                &TimeZone::UTC,
+                &bot(),
+                &command,
+                |_, _| verdict,
+                no_download,
+            );
             assert!(matches!(result, Ok(None) | Err(Failure::Temporary)));
         }
         update["message"]["sender_chat"] = json!({"id":-1});
@@ -687,9 +746,16 @@ mod tests {
         value["message"]["reply_to_message"] = json!({"from":{"id":100,"is_bot":true}});
         let update = Update::deserialize(value).unwrap();
         let zone = TimeZone::get("Europe/Samara").unwrap();
-        let reply = handle(&mut store, &zone, &bot(), &update, |_, _| Ok(true))
-            .unwrap()
-            .unwrap();
+        let reply = handle(
+            &mut store,
+            &zone,
+            &bot(),
+            &update,
+            |_, _| Ok(true),
+            no_download,
+        )
+        .unwrap()
+        .unwrap();
         assert!(reply.text.contains("2027-01-01 · Чай · 40,00"));
     }
 

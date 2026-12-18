@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BotInfo, Failure, Message, Reply, User, catalog, summary};
+use super::{BotInfo, Failure, Message, Reply, User, catalog, receipts, summary};
 use crate::{
     category,
     db::Store,
@@ -23,7 +23,9 @@ pub(super) enum Command<'a> {
     Manage(category::Action<'a>),
     PeriodMenu(jiff::civil::Date),
     Report(Period),
-    Draft,
+    Draft(usize),
+    ShowReceipt(i64, usize),
+    Pdf(&'a super::pdf::Document, Option<String>),
     Change(Change<'a>),
     Invalid(&'static str),
 }
@@ -49,26 +51,59 @@ pub(super) fn parse<'a>(
     private: bool,
     today: jiff::civil::Date,
 ) -> Option<Command<'a>> {
-    let text = msg.text.as_deref()?.trim();
+    let text = if msg.document.is_some() {
+        msg.caption.as_deref().unwrap_or("").trim()
+    } else {
+        msg.text.as_deref()?.trim()
+    };
     let (first, args) = split(text);
+    let reply_to_bot = msg
+        .reply_to_message
+        .as_ref()
+        .and_then(|m| m.from.as_ref())
+        .is_some_and(|sender| sender.id == bot.id && sender.is_bot);
+    let name = match first.split_once('@') {
+        Some((name, target))
+            if name.starts_with('/') && target.eq_ignore_ascii_case(&bot.username) =>
+        {
+            name
+        }
+        Some(_) if first.starts_with('/') => return None,
+        _ => first,
+    };
+    if let Some(document) = &msg.document {
+        if name != "/receipt" && (first.starts_with('/') || !(private || reply_to_bot)) {
+            return None;
+        }
+        if let Err(reason) = document.validate() {
+            return Some(Command::Invalid(reason));
+        }
+        let day = if name == "/receipt" && !args.is_empty() {
+            let Some(day) = crate::receipt::date(args) else {
+                return Some(Command::Invalid(
+                    "Пример подписи к PDF — /receipt 2026-12-03.",
+                ));
+            };
+            Some(day)
+        } else {
+            None
+        };
+        return Some(Command::Pdf(document, day));
+    }
     let add = |value| {
         Entry::parse(value, &today.to_string()).map_or(Command::Invalid(EXAMPLE), |entry| {
             Command::Change(Change::Add(entry))
         })
     };
     if !first.starts_with('/') {
-        let reply_to_bot = msg
-            .reply_to_message
-            .as_ref()
-            .and_then(|m| m.from.as_ref())
-            .is_some_and(|sender| sender.id == bot.id && sender.is_bot);
-        return (private || reply_to_bot).then(|| add(text));
+        return (private || reply_to_bot).then(|| {
+            if text.contains('\n') {
+                receipts::command(text)
+            } else {
+                add(text)
+            }
+        });
     }
-    let name = match first.split_once('@') {
-        Some((name, target)) if target.eq_ignore_ascii_case(&bot.username) => name,
-        Some(_) => return None,
-        None => first,
-    };
     Some(match name {
         "/start" | "/help" => Command::Help,
         "/add" => add(args),
@@ -78,7 +113,14 @@ pub(super) fn parse<'a>(
             let (start, end) = split(args);
             Period::parse(start, end).map_or(Command::Invalid(summary::RANGE_HELP), Command::Report)
         }
-        "/draft" if args.is_empty() => Command::Draft,
+        "/receipt" => receipts::command(args),
+        "/item" if args.is_empty() => Command::Invalid(crate::receipt::ITEM_HELP),
+        "/item" => Command::Change(Change::Item(args)),
+        "/draft" if args.is_empty() => Command::Draft(0),
+        "/draft" => args.parse::<usize>().ok().filter(|n| *n > 0).map_or(
+            Command::Invalid("Для выбора страницы отправьте /draft 2."),
+            |n| Command::Draft(n - 1),
+        ),
         "/cancel" if args.is_empty() => Command::Change(Change::Cancel),
         "/history" if args.is_empty() => Command::History(1),
         "/history" => args.parse::<u32>().ok().filter(|p| *p > 0).map_or(
@@ -104,8 +146,18 @@ pub(super) fn parse<'a>(
     })
 }
 
-fn preview(db: &Connection, reply: &mut Reply, draft: &Draft, busy: bool) -> rusqlite::Result<()> {
-    let (text, keyboard) = catalog::preview(db, draft, busy)?;
+fn preview(
+    db: &Connection,
+    reply: &mut Reply,
+    draft: &Draft,
+    page: usize,
+    busy: bool,
+) -> rusqlite::Result<()> {
+    let (text, keyboard) = if let Some(receipt) = &draft.receipt {
+        receipts::preview(db, draft, receipt, page, busy)?
+    } else {
+        catalog::preview(db, draft, busy)?
+    };
     reply.text = text;
     reply.markup = Some(keyboard);
     Ok(())
@@ -146,13 +198,19 @@ pub(super) fn render(
             }
             reply.text.push_str("\nСвои записи можно изменить через /edit #12 Такси 400 или удалить через /delete 12. Замените 12 на номер записи.");
         }
-        Command::Draft => match expense::draft(db, source.author)? {
-            Some(draft) => preview(db, reply, &draft, false)?,
+        Command::ShowReceipt(id, page) => reply.text = receipts::show(db, id, page)?,
+        Command::Draft(page) => match expense::draft(db, source.author)? {
+            Some(draft) => preview(db, reply, &draft, page, false)?,
             None => reply.text = EMPTY.into(),
         },
         Command::Change(change) => match expense::change(db, source, change)? {
-            Outcome::Pending(draft) => preview(db, reply, &draft, false)?,
-            Outcome::Busy(draft) => preview(db, reply, &draft, true)?,
+            Outcome::Pending(draft) => preview(db, reply, &draft, 0, false)?,
+            Outcome::Item(draft, index) => {
+                preview(db, reply, &draft, index / receipts::PAGE, false)?
+            }
+            Outcome::InvalidItem => reply.text = crate::receipt::ITEM_HELP.into(),
+            Outcome::Existing(id) => reply.text = receipts::existing(id),
+            Outcome::Busy(draft) => preview(db, reply, &draft, 0, true)?,
             Outcome::Invalid => reply.text = EXAMPLE.into(),
             Outcome::Unavailable => {
                 reply.text = "Запись не найдена или принадлежит другому участнику.".into()
@@ -164,7 +222,7 @@ pub(super) fn render(
             }
         },
         Command::Invalid(reason) => reply.text = reason.into(),
-        Command::Help => {}
+        Command::Help | Command::Pdf(..) => {}
     }
     Ok(())
 }
@@ -255,6 +313,12 @@ pub(super) fn callback(
     }
     let decision = match action {
         "save" => Decision::Save,
+        _ if action.starts_with("also") => {
+            let Some(id) = number(&action[4..]) else {
+                return Ok(stale);
+            };
+            Decision::ConfirmSimilar(id)
+        }
         "delete" => Decision::Delete,
         "cancel" => Decision::Cancel,
         "edit" => Decision::Hint,
@@ -274,9 +338,13 @@ pub(super) fn callback(
         .map_err(|_| Failure::Storage)?
     {
         ResultState::Updated(draft) => {
-            return catalog::preview(&db, &draft, false)
-                .map(screen)
-                .map_err(|_| Failure::Storage);
+            return if let Some(receipt) = &draft.receipt {
+                receipts::preview(&db, &draft, receipt, 0, false)
+            } else {
+                catalog::preview(&db, &draft, false)
+            }
+            .map(screen)
+            .map_err(|_| Failure::Storage);
         }
         ResultState::Hint => {
             return Ok(Response::Notice(
@@ -285,6 +353,13 @@ pub(super) fn callback(
         }
         ResultState::Stale => return Ok(stale),
         ResultState::Cancelled => "Черновик отменён. История не изменилась.".into(),
+        ResultState::Existing(id) => format!(
+            "{} Закройте черновик через /cancel.",
+            receipts::existing(id)
+        ),
+        ResultState::SavedReceipt(id, entry) => {
+            format!("Чек #{id} сохранён\n{entry}\nПозиции — /receipt #{id}")
+        }
         ResultState::Saved(id, entry) => {
             let label = category::label(&db, entry.category).map_err(|_| Failure::Storage)?;
             format!("Расход #{id} сохранён\n{entry}\n{label}")

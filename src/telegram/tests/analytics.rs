@@ -1,6 +1,6 @@
 use super::*;
 
-fn press(store: &mut Store, preview: &Reply, user: i64, label: &str) -> Reply {
+pub(super) fn press(store: &mut Store, preview: &Reply, user: i64, label: &str) -> Reply {
     let rows = preview.markup.as_ref().unwrap()["inline_keyboard"]
         .as_array()
         .unwrap();

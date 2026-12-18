@@ -4,6 +4,7 @@ mod category;
 mod config;
 mod db;
 mod expense;
+mod receipt;
 mod report;
 mod telegram;
 

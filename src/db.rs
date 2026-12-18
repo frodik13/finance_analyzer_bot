@@ -142,7 +142,7 @@ impl Store {
         let mut db = connect(&path, new)?;
         let schema = version(&db)?;
         if !new {
-            if !matches!(schema, 1..=3) {
+            if !matches!(schema, 1..=4) {
                 return Err(DATABASE);
             }
             // Verify the identity before applying any migrations to an existing file.
@@ -153,7 +153,7 @@ impl Store {
             )
             .map_err(|_| DATABASE)?;
         }
-        if schema < 3 {
+        if schema < 4 {
             let migration = db.transaction().map_err(|_| DATABASE)?;
             if new {
                 migration
@@ -168,8 +168,13 @@ impl Store {
                     .execute_batch(include_str!("../migrations/002_expenses.sql"))
                     .map_err(|_| DATABASE)?;
             }
+            if schema < 3 {
+                migration
+                    .execute_batch(include_str!("../migrations/003_categories.sql"))
+                    .map_err(|_| DATABASE)?;
+            }
             migration
-                .execute_batch(include_str!("../migrations/003_categories.sql"))
+                .execute_batch(include_str!("../migrations/004_receipts.sql"))
                 .map_err(|_| DATABASE)?;
             migration.commit().map_err(|_| DATABASE)?;
         }
@@ -296,7 +301,7 @@ pub(crate) mod tests {
         drop(old);
         for _ in 0..2 {
             let db = store.budget(-7).unwrap().unwrap();
-            assert_eq!(version(&db).unwrap(), 3);
+            assert_eq!(version(&db).unwrap(), 4);
             assert!(db.table_exists(None, "expenses").unwrap());
             assert!(db.table_exists(None, "drafts").unwrap());
             let created: i64 = db
@@ -340,7 +345,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(old);
         let db = store.budget(7).unwrap().unwrap();
-        assert_eq!(version(&db).unwrap(), 3);
+        assert_eq!(version(&db).unwrap(), 4);
         let draft = crate::expense::draft(&db, 7).unwrap().unwrap();
         assert!(!draft.remember);
         assert_eq!(draft.entry.kopecks, 10000);
@@ -348,6 +353,48 @@ pub(crate) mod tests {
         let summary = crate::report::summarize(&db, period, false).unwrap();
         assert_eq!(summary.rows, vec![("Без категории".to_string(), 35000)]);
         assert_eq!(summary.count, 1);
+    }
+
+    #[test]
+    fn v3_upgrade_preserves_categorized_expenses_rules_and_open_draft() {
+        let root = TestDir::new();
+        let mut store = Store::open(&root.0).unwrap();
+        let key: String = store
+            .registry
+            .query_row(
+                "INSERT INTO budgets (chat_id) VALUES (19) RETURNING budget_key",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let old = connect(&store.budgets.join(format!("{key}.sqlite3")), true).unwrap();
+        old.execute_batch(include_str!("../migrations/001_budget.sql"))
+            .unwrap();
+        old.execute("INSERT INTO budget (id, budget_key) VALUES (1, ?1)", [&key])
+            .unwrap();
+        old.execute_batch(include_str!("../migrations/002_expenses.sql"))
+            .unwrap();
+        old.execute_batch(include_str!("../migrations/003_categories.sql"))
+            .unwrap();
+        old.execute_batch(
+            "INSERT INTO expenses(author_id,spent_on,title,kopecks,category_id)
+             VALUES (19,'2026-12-03','Чай',7000,1);
+             INSERT INTO category_rules(title_key,category_id) VALUES ('чай',1);
+             INSERT INTO drafts(author_id,deleting,title,spent_on,kopecks,category_id,remember)
+             VALUES (19,0,'Завтрак','2026-12-03',12000,7,1);",
+        )
+        .unwrap();
+        drop(old);
+        let db = store.budget(19).unwrap().unwrap();
+        let draft = crate::expense::draft(&db, 19).unwrap().unwrap();
+        assert!(draft.remember && draft.receipt.is_none());
+        assert_eq!(draft.entry.category, Some(7));
+        assert_eq!(crate::category::suggest(&db, "Чай").unwrap(), Some(1));
+        let period = crate::report::Period::parse("2026-12-03", "2026-12-03").unwrap();
+        assert_eq!(
+            crate::report::summarize(&db, period, false).unwrap().rows,
+            vec![("Продукты".to_string(), 7000)]
+        );
     }
 
     #[test]
@@ -362,7 +409,7 @@ pub(crate) mod tests {
             .budget(1)
             .unwrap()
             .unwrap()
-            .execute_batch("PRAGMA user_version = 4")
+            .execute_batch("PRAGMA user_version = 5")
             .unwrap();
         assert!(store.budget(1).is_err());
         store
