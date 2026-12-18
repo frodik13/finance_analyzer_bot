@@ -1,0 +1,13 @@
+/target
+/.cargo/credentials
+/.cargo/credentials.toml
+.env.*
+*.env
+/data/
+/secrets/
+*.key
+*.pem
+*.sqlite*
+*.db
+*.db-*
+*.log
