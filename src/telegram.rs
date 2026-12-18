@@ -1,4 +1,6 @@
+mod catalog;
 mod manual;
+mod summary;
 
 use std::{thread, time::Duration};
 
@@ -307,7 +309,7 @@ fn handle(
         .and_then(|seconds| Timestamp::new(seconds, 0).ok())
         .unwrap_or_else(Timestamp::now);
     let date = zone.to_datetime(sent).date();
-    let Some(command) = manual::parse(msg, bot, private, &date.to_string()) else {
+    let Some(command) = manual::parse(msg, bot, private, date) else {
         return Ok(None);
     };
     if !private && !is_member(chat.id, user.id)? {
@@ -332,7 +334,7 @@ fn handle(
             format!("/add@{} Такси 350", bot.username)
         };
         reply.text = format!(
-            "{title} · {date}\n\nДобавить расход — {example}\nСначала проверьте черновик и нажмите «Сохранить».\n\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
+            "{title} · {date}\n\nДобавить расход — {example}\nПроверьте сумму и категорию. Чтобы применять выбор в будущем, нажмите «Запомнить», затем «Сохранить».\n\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/categories — категории бюджета\n/rules — сохранённые правила\n/report — отчёт за период\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
         );
     } else {
         let Some(message) = msg.message_id.filter(|id| *id > 0) else {
@@ -402,6 +404,7 @@ pub fn poll(config: Config, store: &mut Store) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
+    mod analytics;
     use super::*;
     use crate::db::tests::TestDir;
 
@@ -516,8 +519,19 @@ mod tests {
         index: usize,
         member: bool,
     ) -> manual::Response {
+        click_at(store, preview, user, 0, index, member)
+    }
+
+    fn click_at(
+        store: &mut Store,
+        preview: &Reply,
+        user: i64,
+        row: usize,
+        index: usize,
+        member: bool,
+    ) -> manual::Response {
         let markup = preview.markup.as_ref().unwrap();
-        let data = &markup["inline_keyboard"][0][index]["callback_data"];
+        let data = &markup["inline_keyboard"][row][index]["callback_data"];
         assert!(data.as_str().unwrap().len() <= 64);
         let update = Update::deserialize(json!({
             "update_id":123,"callback_query":{

@@ -1,3 +1,4 @@
+use crate::category;
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, Result, Row, TransactionBehavior};
 
@@ -6,6 +7,7 @@ pub struct Entry {
     pub title: String,
     pub kopecks: i64,
     pub date: String,
+    pub category: Option<i64>,
 }
 
 fn kopecks(input: &str) -> Option<i64> {
@@ -76,6 +78,7 @@ impl Entry {
             title: title.to_owned(),
             kopecks,
             date: date.to_owned(),
+            category: None,
         })
     }
 
@@ -84,6 +87,7 @@ impl Entry {
             title: row.get("title")?,
             kopecks: row.get("kopecks")?,
             date: row.get("spent_on")?,
+            category: row.get("category_id")?,
         })
     }
 }
@@ -105,12 +109,13 @@ pub struct Draft {
     pub token: String,
     pub target: Option<i64>,
     pub deleting: bool,
+    pub remember: bool,
     pub entry: Entry,
 }
 
 pub fn draft(db: &Connection, author: i64) -> Result<Option<Draft>> {
     db.query_row(
-        "SELECT token, target_id, deleting, spent_on, title, kopecks
+        "SELECT token, target_id, deleting, spent_on, title, kopecks, category_id, remember
          FROM drafts WHERE author_id = ?1",
         [author],
         |row| {
@@ -118,6 +123,7 @@ pub fn draft(db: &Connection, author: i64) -> Result<Option<Draft>> {
                 token: row.get(0)?,
                 target: row.get(1)?,
                 deleting: row.get(2)?,
+                remember: row.get("remember")?,
                 entry: Entry::read(row)?,
             })
         },
@@ -149,13 +155,18 @@ pub struct Source {
     pub author: i64,
 }
 
+impl Source {
+    pub fn claim(&self, db: &Connection) -> Result<bool> {
+        Ok(db.execute(
+            "INSERT INTO handled_messages VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            (self.chat, self.message),
+        )? == 1)
+    }
+}
+
 pub fn change(db: &mut Connection, source: Source, change: Change<'_>) -> Result<Outcome> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute(
-        "INSERT INTO handled_messages VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-        (source.chat, source.message),
-    )? == 0
-    {
+    if !source.claim(&tx)? {
         return Ok(Outcome::Duplicate);
     }
     let result = prepare(&tx, source.author, change)?;
@@ -173,40 +184,79 @@ fn prepare(db: &Connection, author: i64, change: Change<'_>) -> Result<Outcome> 
             },
         );
     }
-    let (target, deleting, entry) = match (change, draft(db, author)?) {
-        (Change::EditDraft(text), Some(current)) if !current.deleting => (
+    match (change, draft(db, author)?) {
+        (Change::EditDraft(text), Some(current)) if !current.deleting => edit(
+            db,
+            author,
             current.target,
-            false,
-            Entry::parse(text, &current.entry.date),
+            current.entry,
+            text,
+            current.remember,
         ),
-        (_, Some(current)) => return Ok(Outcome::Busy(current)),
-        (Change::Add(entry), None) => (None, false, Some(entry)),
-        (Change::EditDraft(_) | Change::Cancel, None) => return Ok(Outcome::NoDraft),
+        (_, Some(current)) => Ok(Outcome::Busy(current)),
+        (Change::Add(mut entry), None) => {
+            entry.category = category::suggest(db, &entry.title)?;
+            pending(db, author, None, false, entry, false)
+        }
+        (Change::EditDraft(_) | Change::Cancel, None) => Ok(Outcome::NoDraft),
         (action @ (Change::Edit(id, _) | Change::Delete(id)), None) => {
-            let Some(old) = db.query_row(
-                "SELECT title, kopecks, spent_on FROM expenses WHERE id = ?1 AND author_id = ?2",
-                (id, author), Entry::read,
-            ).optional()? else {
+            let Some(old) = db
+                .query_row(
+                    "SELECT title, kopecks, spent_on, category_id FROM expenses
+                 WHERE id = ?1 AND author_id = ?2",
+                    (id, author),
+                    Entry::read,
+                )
+                .optional()?
+            else {
                 return Ok(Outcome::Unavailable);
             };
-            if let Change::Edit(_, text) = action {
-                (Some(id), false, Entry::parse(text, &old.date))
-            } else {
-                (Some(id), true, Some(old))
+            match action {
+                Change::Edit(_, "") => pending(db, author, Some(id), false, old, false),
+                Change::Edit(_, text) => edit(db, author, Some(id), old, text, false),
+                _ => pending(db, author, Some(id), true, old, false),
             }
         }
-    };
-    let Some(entry) = entry else {
+    }
+}
+
+fn edit(
+    db: &Connection,
+    author: i64,
+    target: Option<i64>,
+    old: Entry,
+    text: &str,
+    remember: bool,
+) -> Result<Outcome> {
+    let Some(mut entry) = Entry::parse(text, &old.date) else {
         return Ok(Outcome::Invalid);
     };
+    let same_title = category::normalize(&old.title) == category::normalize(&entry.title);
+    entry.category = if same_title {
+        old.category
+    } else {
+        category::suggest(db, &entry.title)?
+    };
+    pending(db, author, target, false, entry, same_title && remember)
+}
+
+fn pending(
+    db: &Connection,
+    author: i64,
+    target: Option<i64>,
+    deleting: bool,
+    entry: Entry,
+    remember: bool,
+) -> Result<Outcome> {
     // A replacement gets a fresh token, invalidating all earlier keyboards.
     let token = db.query_row(
-        "INSERT INTO drafts (author_id, target_id, deleting, title, kopecks, spent_on)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO drafts (author_id, target_id, deleting, title, kopecks, spent_on, category_id, remember)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(author_id) DO UPDATE SET token = excluded.token, target_id = excluded.target_id,
-         deleting = excluded.deleting, title = excluded.title, kopecks = excluded.kopecks, spent_on = excluded.spent_on
+         deleting = excluded.deleting, title = excluded.title, kopecks = excluded.kopecks,
+         spent_on = excluded.spent_on, category_id = excluded.category_id, remember = excluded.remember
          RETURNING token",
-        (author, target, deleting, &entry.title, entry.kopecks, &entry.date),
+        (author, target, deleting, &entry.title, entry.kopecks, &entry.date, entry.category, remember),
         |row| row.get(0),
     )?;
     Ok(Outcome::Pending(Draft {
@@ -214,10 +264,13 @@ fn prepare(db: &Connection, author: i64, change: Change<'_>) -> Result<Outcome> 
         target,
         deleting,
         entry,
+        remember,
     }))
 }
 
 pub enum Decision {
+    Pick(Option<i64>),
+    Remember,
     Save,
     Delete,
     Cancel,
@@ -225,6 +278,7 @@ pub enum Decision {
 }
 
 pub enum ResultState {
+    Updated(Draft),
     Saved(i64, Entry),
     Deleted(i64),
     Cancelled,
@@ -245,6 +299,44 @@ pub fn decide(
     if matches!(decision, Decision::Hint) {
         return Ok(ResultState::Hint);
     }
+    if matches!(decision, Decision::Pick(_) | Decision::Remember) {
+        if current.deleting {
+            return Ok(ResultState::Stale);
+        }
+        let mut current = current;
+        if let Decision::Pick(id) = decision {
+            if let Some(id) = id
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(ResultState::Stale);
+            }
+            current.entry.category = id;
+        } else {
+            current.remember = !current.remember;
+        }
+        current.token = tx.query_row(
+            "UPDATE drafts SET category_id = ?1, remember = ?2, token = lower(hex(randomblob(16)))
+             WHERE author_id = ?3 RETURNING token",
+            (current.entry.category, current.remember, author),
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        return Ok(ResultState::Updated(current));
+    }
+    if matches!(decision, Decision::Save) && current.remember && !current.deleting {
+        tx.execute(
+            "INSERT INTO category_rules (title_key, category_id) VALUES (?1, ?2)
+             ON CONFLICT(title_key) DO UPDATE SET category_id = excluded.category_id",
+            (
+                category::normalize(&current.entry.title),
+                current.entry.category,
+            ),
+        )?;
+    }
     tx.execute(
         "DELETE FROM drafts WHERE author_id = ?1 AND token = ?2",
         (author, token),
@@ -264,9 +356,16 @@ pub fn decide(
         }
         (Decision::Save, false, Some(id)) => {
             if tx.execute(
-                "UPDATE expenses SET title = ?1, kopecks = ?2, spent_on = ?3
-                 WHERE id = ?4 AND author_id = ?5",
-                (&entry.title, entry.kopecks, &entry.date, id, author),
+                "UPDATE expenses SET title = ?1, kopecks = ?2, spent_on = ?3, category_id = ?4
+                 WHERE id = ?5 AND author_id = ?6",
+                (
+                    &entry.title,
+                    entry.kopecks,
+                    &entry.date,
+                    entry.category,
+                    id,
+                    author,
+                ),
             )? != 1
             {
                 return Ok(ResultState::Stale);
@@ -275,8 +374,8 @@ pub fn decide(
         }
         (Decision::Save, false, None) => {
             tx.execute(
-                "INSERT INTO expenses (author_id,title,kopecks,spent_on) VALUES (?1, ?2, ?3, ?4)",
-                (author, &entry.title, entry.kopecks, &entry.date),
+                "INSERT INTO expenses (author_id,title,kopecks,spent_on,category_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                (author, &entry.title, entry.kopecks, &entry.date, entry.category),
             )?;
             ResultState::Saved(tx.last_insert_rowid(), entry)
         }
@@ -288,14 +387,15 @@ pub fn decide(
 
 pub const PAGE_SIZE: i64 = 10;
 
-pub fn history(db: &Connection, page: u32) -> Result<Vec<(i64, Entry)>> {
+pub fn history(db: &Connection, page: u32) -> Result<Vec<(i64, Entry, String)>> {
     let offset = i64::from(page.saturating_sub(1)) * PAGE_SIZE;
     db.prepare(
-        "SELECT id, title, kopecks, spent_on FROM expenses
-         ORDER BY spent_on DESC, id DESC LIMIT ?1 OFFSET ?2",
+        "SELECT e.id, e.title, e.kopecks, e.spent_on, e.category_id, coalesce(c.path, ?3)
+         FROM expenses e LEFT JOIN category_paths c ON e.category_id = c.id
+         ORDER BY e.spent_on DESC, e.id DESC LIMIT ?1 OFFSET ?2",
     )?
-    .query_map((PAGE_SIZE + 1, offset), |row| {
-        Ok((row.get(0)?, Entry::read(row)?))
+    .query_map((PAGE_SIZE + 1, offset, category::NONE), |row| {
+        Ok((row.get(0)?, Entry::read(row)?, row.get(5)?))
     })?
     .collect()
 }
@@ -363,6 +463,8 @@ mod tests {
     fn connection() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../migrations/002_expenses.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../migrations/003_categories.sql"))
             .unwrap();
         db
     }

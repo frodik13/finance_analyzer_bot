@@ -4,10 +4,12 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BotInfo, Failure, Message, Reply, User};
+use super::{BotInfo, Failure, Message, Reply, User, catalog, summary};
 use crate::{
+    category,
     db::Store,
     expense::{self, Change, Decision, Draft, Entry, Outcome, ResultState, Source},
+    report::Period,
 };
 
 const EXAMPLE: &str = "Укажите название и сумму в рублях, например «Такси 350» или «Кофе 149,90». Дату можно указать в начале, например «2026-12-03 Такси 350».";
@@ -17,17 +19,21 @@ const STALE: &str = "Эта кнопка устарела или чернови�
 pub(super) enum Command<'a> {
     Help,
     History(u32),
+    Catalog { rules: bool, page: u32 },
+    Manage(category::Action<'a>),
+    PeriodMenu(jiff::civil::Date),
+    Report(Period),
     Draft,
     Change(Change<'a>),
     Invalid(&'static str),
 }
 
-fn split(text: &str) -> (&str, &str) {
+pub(super) fn split(text: &str) -> (&str, &str) {
     text.split_once(char::is_whitespace)
         .map_or((text, ""), |(name, rest)| (name, rest.trim_start()))
 }
 
-fn number(text: &str) -> Option<i64> {
+pub(super) fn number(text: &str) -> Option<i64> {
     let digits = text.strip_prefix('#').unwrap_or(text);
     digits
         .bytes()
@@ -41,12 +47,12 @@ pub(super) fn parse<'a>(
     msg: &'a Message,
     bot: &BotInfo,
     private: bool,
-    today: &str,
+    today: jiff::civil::Date,
 ) -> Option<Command<'a>> {
     let text = msg.text.as_deref()?.trim();
     let (first, args) = split(text);
     let add = |value| {
-        Entry::parse(value, today).map_or(Command::Invalid(EXAMPLE), |entry| {
+        Entry::parse(value, &today.to_string()).map_or(Command::Invalid(EXAMPLE), |entry| {
             Command::Change(Change::Add(entry))
         })
     };
@@ -66,6 +72,12 @@ pub(super) fn parse<'a>(
     Some(match name {
         "/start" | "/help" => Command::Help,
         "/add" => add(args),
+        "/categories" | "/rules" => catalog::parse(name == "/rules", args),
+        "/report" if args.is_empty() => Command::PeriodMenu(today),
+        "/report" => {
+            let (start, end) = split(args);
+            Period::parse(start, end).map_or(Command::Invalid(summary::RANGE_HELP), Command::Report)
+        }
         "/draft" if args.is_empty() => Command::Draft,
         "/cancel" if args.is_empty() => Command::Change(Change::Cancel),
         "/history" if args.is_empty() => Command::History(1),
@@ -92,26 +104,11 @@ pub(super) fn parse<'a>(
     })
 }
 
-fn preview(reply: &mut Reply, draft: Draft, busy: bool) {
-    let label = match (draft.target, draft.deleting) {
-        (Some(id), true) => format!("Удалить расход #{id}?"),
-        (Some(id), false) => format!("Исправление расхода #{id}"),
-        _ => "Новый расход".to_owned(),
-    };
-    let prefix = if busy {
-        "Сначала завершите текущий черновик или отправьте /cancel. Новый ввод не сохранён.\n\n"
-    } else {
-        ""
-    };
-    reply.text = format!("{prefix}{label}\n{}", draft.entry);
-    let button = |label: &str, action: &str| json!({"text":label,"callback_data":format!("{action}:{}",draft.token)});
-    let mut row = if draft.deleting {
-        vec![button("Удалить", "delete")]
-    } else {
-        vec![button("Сохранить", "save"), button("Исправить", "edit")]
-    };
-    row.push(button("Отменить", "cancel"));
-    reply.markup = Some(json!({"inline_keyboard":[row]}));
+fn preview(db: &Connection, reply: &mut Reply, draft: &Draft, busy: bool) -> rusqlite::Result<()> {
+    let (text, keyboard) = catalog::preview(db, draft, busy)?;
+    reply.text = text;
+    reply.markup = Some(keyboard);
+    Ok(())
 }
 
 pub(super) fn render(
@@ -121,6 +118,14 @@ pub(super) fn render(
     reply: &mut Reply,
 ) -> rusqlite::Result<()> {
     match command {
+        Command::Catalog { rules, page } => reply.text = catalog::catalog(db, rules, page)?,
+        Command::Manage(action) => reply.text = catalog::manage(db, source, action)?,
+        Command::PeriodMenu(date) => summary::menu(reply, date),
+        Command::Report(period) => {
+            let (text, markup) = summary::show(db, period, false, 0)?;
+            reply.text = text;
+            reply.markup = Some(markup);
+        }
         Command::History(page) => {
             let entries = expense::history(db, page)?;
             if entries.is_empty() {
@@ -133,8 +138,8 @@ pub(super) fn render(
                 return Ok(());
             }
             reply.text = format!("История расходов · стр. {page}\n");
-            for (id, entry) in entries.iter().take(expense::PAGE_SIZE as usize) {
-                let _ = writeln!(reply.text, "\n#{id} · {entry}");
+            for (id, entry, label) in entries.iter().take(expense::PAGE_SIZE as usize) {
+                let _ = writeln!(reply.text, "\n#{id} · {entry} · {label}");
             }
             if entries.len() > expense::PAGE_SIZE as usize {
                 let _ = writeln!(reply.text, "\nДалее — /history {}", u64::from(page) + 1);
@@ -142,12 +147,12 @@ pub(super) fn render(
             reply.text.push_str("\nСвои записи можно изменить через /edit #12 Такси 400 или удалить через /delete 12. Замените 12 на номер записи.");
         }
         Command::Draft => match expense::draft(db, source.author)? {
-            Some(draft) => preview(reply, draft, false),
+            Some(draft) => preview(db, reply, &draft, false)?,
             None => reply.text = EMPTY.into(),
         },
         Command::Change(change) => match expense::change(db, source, change)? {
-            Outcome::Pending(draft) => preview(reply, draft, false),
-            Outcome::Busy(draft) => preview(reply, draft, true),
+            Outcome::Pending(draft) => preview(db, reply, &draft, false)?,
+            Outcome::Busy(draft) => preview(db, reply, &draft, true)?,
             Outcome::Invalid => reply.text = EXAMPLE.into(),
             Outcome::Unavailable => {
                 reply.text = "Запись не найдена или принадлежит другому участнику.".into()
@@ -200,8 +205,6 @@ pub(super) fn callback(
     let chat = &msg.chat;
     if author <= 0
         || query.from.is_bot
-        || token.len() != 32
-        || !token.bytes().all(|b| b.is_ascii_hexdigit())
         || !msg
             .from
             .as_ref()
@@ -216,13 +219,6 @@ pub(super) fn callback(
     {
         return Ok(stale);
     }
-    let decision = match action {
-        "save" => Decision::Save,
-        "delete" => Decision::Delete,
-        "cancel" => Decision::Cancel,
-        "edit" => Decision::Hint,
-        _ => return Ok(stale),
-    };
     if chat.is_group() {
         if !member(chat.id, author)? {
             return Ok(stale);
@@ -233,9 +229,55 @@ pub(super) fn callback(
     let Some(mut db) = store.budget(chat.id).map_err(|_| Failure::Storage)? else {
         return Ok(stale);
     };
+    let screen = |(text, markup): (String, Value)| {
+        Response::Edit(json!({
+            "chat_id":chat.id, "message_id":message_id,"text":text,"reply_markup":markup
+        }))
+    };
+    if action == "report" {
+        if token == "custom" {
+            return Ok(Response::Notice(summary::RANGE_HELP));
+        }
+        let Some((period, detailed, page)) = summary::parse(token) else {
+            return Ok(stale);
+        };
+        return summary::show(&db, period, detailed, page)
+            .map(screen)
+            .map_err(|_| Failure::Storage);
+    }
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(stale);
+    }
+    if action.starts_with("choose") || action == "back" {
+        return Ok(catalog::draft_screen(&db, author, token, action)
+            .map_err(|_| Failure::Storage)?
+            .map_or(stale, screen));
+    }
+    let decision = match action {
+        "save" => Decision::Save,
+        "delete" => Decision::Delete,
+        "cancel" => Decision::Cancel,
+        "edit" => Decision::Hint,
+        "remember" => Decision::Remember,
+        _ => {
+            let Some(id) = action
+                .strip_prefix("pick")
+                .and_then(|id| id.parse::<i64>().ok())
+                .filter(|id| *id >= 0)
+            else {
+                return Ok(stale);
+            };
+            Decision::Pick((id != 0).then_some(id))
+        }
+    };
     let text = match expense::decide(&mut db, author, token, decision)
         .map_err(|_| Failure::Storage)?
     {
+        ResultState::Updated(draft) => {
+            return catalog::preview(&db, &draft, false)
+                .map(screen)
+                .map_err(|_| Failure::Storage);
+        }
         ResultState::Hint => {
             return Ok(Response::Notice(
                 "Отправьте /edit Такси 400 с новым названием и суммой. Дату можно указать перед названием.",
@@ -243,7 +285,10 @@ pub(super) fn callback(
         }
         ResultState::Stale => return Ok(stale),
         ResultState::Cancelled => "Черновик отменён. История не изменилась.".into(),
-        ResultState::Saved(id, entry) => format!("Расход #{id} сохранён\n{entry}"),
+        ResultState::Saved(id, entry) => {
+            let label = category::label(&db, entry.category).map_err(|_| Failure::Storage)?;
+            format!("Расход #{id} сохранён\n{entry}\n{label}")
+        }
         ResultState::Deleted(id) => format!("Расход #{id} удалён."),
     };
     Ok(Response::Edit(

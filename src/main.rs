@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod category;
 mod config;
 mod db;
 mod expense;
+mod report;
 mod telegram;
 
 use std::{path::Path, process::ExitCode};

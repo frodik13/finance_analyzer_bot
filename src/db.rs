@@ -142,7 +142,7 @@ impl Store {
         let mut db = connect(&path, new)?;
         let schema = version(&db)?;
         if !new {
-            if !matches!(schema, 1 | 2) {
+            if !matches!(schema, 1..=3) {
                 return Err(DATABASE);
             }
             // Verify the identity before applying any migrations to an existing file.
@@ -153,7 +153,7 @@ impl Store {
             )
             .map_err(|_| DATABASE)?;
         }
-        if schema < 2 {
+        if schema < 3 {
             let migration = db.transaction().map_err(|_| DATABASE)?;
             if new {
                 migration
@@ -163,8 +163,13 @@ impl Store {
                     .execute("INSERT INTO budget (id, budget_key) VALUES (1, ?1)", [&key])
                     .map_err(|_| DATABASE)?;
             }
+            if schema < 2 {
+                migration
+                    .execute_batch(include_str!("../migrations/002_expenses.sql"))
+                    .map_err(|_| DATABASE)?;
+            }
             migration
-                .execute_batch(include_str!("../migrations/002_expenses.sql"))
+                .execute_batch(include_str!("../migrations/003_categories.sql"))
                 .map_err(|_| DATABASE)?;
             migration.commit().map_err(|_| DATABASE)?;
         }
@@ -291,7 +296,7 @@ pub(crate) mod tests {
         drop(old);
         for _ in 0..2 {
             let db = store.budget(-7).unwrap().unwrap();
-            assert_eq!(version(&db).unwrap(), 2);
+            assert_eq!(version(&db).unwrap(), 3);
             assert!(db.table_exists(None, "expenses").unwrap());
             assert!(db.table_exists(None, "drafts").unwrap());
             let created: i64 = db
@@ -307,6 +312,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn upgrade_from_v2_keeps_prior_expenses_and_draft_without_auto_assigning_categories() {
+        let root = TestDir::new();
+        let mut store = Store::open(&root.0).unwrap();
+        let key: String = store
+            .registry
+            .query_row(
+                "INSERT INTO budgets (chat_id) VALUES (7) RETURNING budget_key",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let path = store.budgets.join(format!("{key}.sqlite3"));
+        let old = connect(&path, true).unwrap();
+        old.execute_batch(include_str!("../migrations/001_budget.sql"))
+            .unwrap();
+        old.execute("INSERT INTO budget (id, budget_key) VALUES (1, ?1)", [&key])
+            .unwrap();
+        old.execute_batch(include_str!("../migrations/002_expenses.sql"))
+            .unwrap();
+        old.execute_batch(
+            "INSERT INTO expenses(author_id, spent_on, title, kopecks)
+             VALUES (7,'2026-12-03','Такси',35000);
+             INSERT INTO drafts(author_id,deleting,title,spent_on,kopecks)
+             VALUES (7,0,'Кофе','2026-12-03',10000);",
+        )
+        .unwrap();
+        drop(old);
+        let db = store.budget(7).unwrap().unwrap();
+        assert_eq!(version(&db).unwrap(), 3);
+        let draft = crate::expense::draft(&db, 7).unwrap().unwrap();
+        assert!(!draft.remember);
+        assert_eq!(draft.entry.kopecks, 10000);
+        let period = crate::report::Period::parse("2026-12-03", "2026-12-03").unwrap();
+        let summary = crate::report::summarize(&db, period, false).unwrap();
+        assert_eq!(summary.rows, vec![("Без категории".to_string(), 35000)]);
+        assert_eq!(summary.count, 1);
+    }
+
+    #[test]
     fn swapped_files_and_unsupported_schema_are_rejected() {
         let root = TestDir::new();
         let mut store = Store::open(&root.0).unwrap();
@@ -318,7 +362,7 @@ pub(crate) mod tests {
             .budget(1)
             .unwrap()
             .unwrap()
-            .execute_batch("PRAGMA user_version = 3")
+            .execute_batch("PRAGMA user_version = 4")
             .unwrap();
         assert!(store.budget(1).is_err());
         store
