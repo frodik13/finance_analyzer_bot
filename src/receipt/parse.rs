@@ -168,6 +168,50 @@ pub(super) fn item(line: &str) -> Option<Item> {
     })
 }
 
+// Some fiscal PDFs put a numbered title and its calculation on separate lines.
+// "Цена * Кол" specifies the order even when both operands are integers.
+fn calculation(line: &str) -> Option<&str> {
+    let (label, rest) = line.split_once(['*', '×'])?;
+    if label.trim().to_lowercase() != "цена" {
+        return None;
+    }
+    let (count, values) = rest.trim_start().split_once(char::is_whitespace)?;
+    matches!(
+        count.trim_end_matches('.').to_lowercase().as_str(),
+        "кол" | "кол-во" | "количество"
+    )
+    .then_some(values.trim())
+}
+
+fn numbered_title(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == line.len() {
+        return None;
+    }
+    let title = rest.trim_start().strip_prefix(['.', ')'])?.trim_start();
+    Some(
+        title
+            .strip_prefix("[М]")
+            .or_else(|| title.strip_prefix("[M]"))
+            .unwrap_or(title)
+            .trim_start(),
+    )
+}
+
+fn calculated_item(title: &str, values: &str) -> Option<Item> {
+    let (operands, subtotal) = values.split_once('=')?;
+    let (unit, qty) = operands.split_once(['*', '×', 'x', 'х'])?;
+    product(title, qty.trim(), unit.trim(), Some(price(subtotal)?))
+}
+
+fn push_item(items: &mut Vec<Item>, product: Item) -> Result<(), &'static str> {
+    if items.len() >= MAX_ITEMS {
+        return Err("В одном чеке допустимо до 100 позиций.");
+    }
+    items.push(product);
+    Ok(())
+}
+
 fn fiscal_fields(line: &str, fields: &mut [Option<String>; 3]) -> Result<bool, &'static str> {
     let mut parts = line.split([' ', ':', '№', '=']).filter(|p| !p.is_empty());
     let mut found = false;
@@ -216,7 +260,10 @@ pub fn parse(
     let mut discount = 0i64;
     let mut items = Vec::new();
     let mut skipped = 0;
-    let mut previous = None;
+    let labelled = input
+        .lines()
+        .any(|line| calculation(line).is_some_and(|s| s.contains('=')));
+    let mut previous: Option<String> = None;
     let mut table = None;
     let mut total_label = None;
     let mut waiting_for_total = false;
@@ -231,6 +278,10 @@ pub fn parse(
             continue;
         }
         let lower = line.to_lowercase();
+        // The form type is not the fiscal document number.
+        if after(&lower, &["код формы фд"]).is_some() {
+            continue;
+        }
         if lower.contains("возврат")
             || lower == "расход"
             || lower.starts_with("кассовый чек расход")
@@ -311,10 +362,36 @@ pub fn parse(
             }
             continue;
         }
+        if after(&lower, &["место расчетов", "место расчётов"]).is_some()
+        {
+            let place = line
+                .splitn(3, ' ')
+                .nth(2)
+                .unwrap_or_default()
+                .trim_start_matches([':', ' ']);
+            shop = name(place).map(str::to_owned);
+            continue;
+        }
         if let Some((label, value)) = line.split_once(':')
             && matches!(label.trim().to_lowercase().as_str(), "магазин" | "продавец")
         {
             shop = Some(name(value).ok_or(INVALID)?.to_owned());
+            continue;
+        }
+        if labelled {
+            if let Some(values) = calculation(&lower) {
+                let title = previous.take().ok_or(INVALID)?;
+                push_item(&mut items, calculated_item(&title, values).ok_or(INVALID)?)?;
+            } else if let Some(title) = numbered_title(&line) {
+                if previous.is_some() {
+                    return Err(INVALID);
+                }
+                previous = Some(title.to_owned());
+            } else if let Some(title) = &mut previous {
+                // A long product name may wrap onto the next line in the PDF.
+                title.push(' ');
+                title.push_str(&line);
+            }
             continue;
         }
         if [
@@ -380,10 +457,7 @@ pub fn parse(
             parse_line(&line)
         };
         if let Some(product) = parsed {
-            if items.len() >= MAX_ITEMS {
-                return Err("В одном чеке допустимо до 100 позиций.");
-            }
-            items.push(product);
+            push_item(&mut items, product)?;
         } else if let Some(title) = name(&line) {
             previous = Some(title.to_owned());
         } else {
@@ -391,6 +465,9 @@ pub fn parse(
         }
     }
     if previous.is_some() {
+        if labelled {
+            return Err(INVALID);
+        }
         skipped += 1
     }
     let total = total.ok_or(TOTAL)?;
@@ -461,6 +538,66 @@ mod tests {
         }
         assert_eq!(item("Яблоки 0.125 × 2.04").unwrap().subtotal, 26);
         assert_eq!(item("Яблоки 1,5 кг × 200").unwrap().quantity, 1500);
+    }
+
+    #[test]
+    fn numbered_fiscal_pdf_keeps_repeated_items_and_ignores_service_fields() {
+        let input = r#"ООО Тест
+Адрес магазина 123
+Дата | Время                     05.01.2026 | 12:00
+Место расчетов                   Магазин у дома
+Смена №                          42
+Чек №                            7
+КАССОВЫЙ ЧЕК
+приход
+1 . [М] Молоко 1 л
+Цена * Кол                       60.00 * 2 шт. = 120.00
+НДС 10%
+Способ расчета                   Полный расчет
+Предмет расчета                  ТМ
+2 . [М] Молоко 1 л
+Цена * Кол                       60.00 * 1 шт. = 60.00
+3. Яблоки
+   сезонные
+Цена * Кол                       100.00 * 0.500 кг = 50.00
+Итог                             230.00
+Безналичные                      230.00
+ФД                               321
+ФН                               123
+ФПД                              456
+Код формы ФД                     3"#;
+        let (entry, receipt) = parse(input, "PDF", None).unwrap();
+        assert_eq!(entry.title, "Магазин у дома");
+        assert_eq!(entry.date, "2026-01-05");
+        assert_eq!(entry.kopecks, 23000);
+        assert_eq!(receipt.difference(&entry), 0);
+        assert_eq!(receipt.fiscal.as_deref(), Some("123:321:456"));
+        assert_eq!(receipt.skipped, 0);
+        assert_eq!(receipt.items.len(), 3);
+        assert_eq!(receipt.items[0].title, "Молоко 1 л");
+        assert_eq!(receipt.items[1].title, receipt.items[0].title);
+        assert_eq!(receipt.items[0].unit_price, 6000);
+        assert_eq!(receipt.items[0].quantity, 2000);
+        assert_eq!(receipt.items[2].title, "Яблоки сезонные");
+        assert_eq!(receipt.items[2].quantity, 500);
+        assert!(parse(&format!("{input}\nФД 999"), "PDF", None).is_err());
+    }
+
+    #[test]
+    fn numbered_items_require_a_calculation_and_preserve_total_mismatches() {
+        let input = "2026-01-05\n1 . Чай\nЦена * Кол 80 * 2 шт. = 150\nИтог 155";
+        let (entry, receipt) = read(input);
+        assert_eq!(receipt.difference(&entry), -500);
+        assert_eq!(receipt.items[0].unit_price, 8000);
+        assert_eq!(receipt.items[0].quantity, 2000);
+        for bad in [
+            input.replace("1 . Чай", ""),
+            input.replace("Итог", "2 . Хлеб\nИтог"),
+            input.replace("80 *", "ошибка *"),
+            input.replace("2 шт.", "0 шт."),
+        ] {
+            assert!(parse(&bad, "PDF", None).is_err());
+        }
     }
 
     #[test]

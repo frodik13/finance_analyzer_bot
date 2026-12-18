@@ -11,3 +11,4 @@
 *.db
 *.db-*
 *.log
+/examples/*.[pP][dD][fF]
