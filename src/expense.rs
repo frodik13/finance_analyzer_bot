@@ -517,7 +517,7 @@ mod tests {
         assert!(parse(&format!("{} 1", "а".repeat(101))).is_none());
     }
 
-    fn connection() -> Connection {
+    fn v4_connection() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../migrations/002_expenses.sql"))
             .unwrap();
@@ -526,6 +526,39 @@ mod tests {
         db.execute_batch(include_str!("../migrations/004_receipts.sql"))
             .unwrap();
         db
+    }
+
+    fn connection() -> Connection {
+        let db = v4_connection();
+        db.execute_batch(include_str!("../migrations/005_photos.sql"))
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn photo_migration_preserves_receipt_sources_items_and_duplicate_protection() {
+        let db = v4_connection();
+        db.execute_batch(
+            "INSERT INTO expenses(author_id,spent_on,title,kopecks,receipt_source,fiscal)
+             VALUES (1,'2026-12-03','Дом',1200,'PDF','1:2:3'),
+                    (1,'2026-12-03','Рядом',800,'текст',NULL),
+                    (1,'2026-12-03','Кофе',900,NULL,NULL);
+             INSERT INTO receipt_items(expense_id,line,title,quantity,unit_price,subtotal,kopecks,category_id)
+             VALUES (1,1,'Яйца',1000,1200,1200,1200,1),
+                    (2,1,'Хлеб',1000,800,800,800,1);"
+        ).unwrap();
+        db.execute_batch(include_str!("../migrations/005_photos.sql"))
+            .unwrap();
+        let receipt = Receipt::load(&db, 1).unwrap().unwrap();
+        assert_eq!(receipt.source, "PDF");
+        assert_eq!(receipt.items[0].title, "Яйца");
+        assert_eq!(Receipt::load(&db, 2).unwrap().unwrap().source, "текст");
+        assert!(Receipt::load(&db, 3).unwrap().is_none());
+        let entry = Entry::parse("Дом 12", "2026-12-03").unwrap();
+        assert!(matches!(
+            receipt.duplicate(&db, &entry, None).unwrap(),
+            Some(Duplicate::Exact(1))
+        ));
     }
 
     fn add(db: &mut Connection, message: i64, text: &str) -> Draft {

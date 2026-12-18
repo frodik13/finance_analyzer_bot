@@ -11,7 +11,7 @@ use crate::{
     report::money,
 };
 
-const EXAMPLE: &str = "Отправьте PDF с текстовым слоем или сообщение по образцу\n\n/receipt\n03.12.2026\nМагазин: У дома\nМолоко 89,90\nХлеб 54,50\nСредство для посуды 179\nИтого 323,40\n\nПосмотреть запись — /receipt #12.";
+const EXAMPLE: &str = "Отправьте фото чека, PDF с текстовым слоем или сообщение по образцу\n\n/receipt\n03.12.2026\nМагазин: У дома\nМолоко 89,90\nХлеб 54,50\nСредство для посуды 179\nИтого 323,40\n\nПосмотреть запись — /receipt #12.";
 pub const PAGE: usize = 5;
 
 pub fn command(text: &str) -> Command<'_> {
@@ -156,6 +156,11 @@ pub fn preview(
     if draft.deleting {
         buttons.push(button("Удалить", "delete"));
     } else {
+        if receipt.source == "фото" {
+            text.push_str(
+                "\nСверьте с фото дату, товары и суммы. При распознавании возможны ошибки.",
+            );
+        }
         if receipt.skipped > 0 {
             let _ = write!(
                 text,

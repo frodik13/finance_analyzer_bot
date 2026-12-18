@@ -1,6 +1,7 @@
 mod catalog;
 mod manual;
-mod pdf;
+mod media;
+mod photo;
 mod receipts;
 mod summary;
 
@@ -35,7 +36,9 @@ struct Message {
     sender_chat: Option<IgnoredAny>,
     text: Option<String>,
     caption: Option<String>,
-    document: Option<pdf::Document>,
+    document: Option<media::Document>,
+    #[serde(default)]
+    photo: Vec<media::PhotoSize>,
     migrate_to_chat_id: Option<i64>,
     migrate_from_chat_id: Option<i64>,
     message_thread_id: Option<i64>,
@@ -187,11 +190,11 @@ impl Telegram {
         decode(&bytes)
     }
 
-    fn updates(&self, offset: u64) -> Result<Vec<Update>, Failure> {
+    fn updates(&self, offset: u64, timeout: u8) -> Result<Vec<Update>, Failure> {
         self.call(
             "getUpdates",
             json!({
-                "offset": offset, "timeout": 30, "limit": 10, "allowed_updates": ["message", "my_chat_member", "callback_query"]
+                "offset": offset, "timeout": timeout, "limit": 10, "allowed_updates": ["message", "my_chat_member", "callback_query"]
             }),
         )
     }
@@ -245,7 +248,8 @@ fn handle(
     bot: &BotInfo,
     update: &Update,
     is_member: impl FnOnce(i64, i64) -> Result<bool, Failure>,
-    download: impl FnOnce(&pdf::Document) -> Result<Vec<u8>, &'static str>,
+    download: impl FnOnce(&str) -> Result<Vec<u8>, &'static str>,
+    photos: &mut photo::Queue,
 ) -> Result<Option<Reply>, Failure> {
     if let Some(change) = &update.my_chat_member {
         let chat = &change.chat;
@@ -256,6 +260,9 @@ fn handle(
         store
             .set_active(chat.id, member.present())
             .map_err(|_| Failure::Storage)?;
+        if !member.present() {
+            photos.cancel_chat(chat.id);
+        }
         if !member.present() || change.old_chat_member.present() {
             return Ok(None);
         }
@@ -286,6 +293,7 @@ fn handle(
         };
         if let Some((old, new)) = migration {
             store.migrate_chat(old, new).map_err(|_| Failure::Storage)?;
+            photos.cancel_chat(old);
             return Ok(None);
         }
     }
@@ -339,7 +347,7 @@ fn handle(
             format!("/add@{} Такси 350", bot.username)
         };
         reply.text = format!(
-            "{title} · {date}\n\nДобавить расход — {example}\nПроверьте сумму и категорию. Чтобы применять выбор в будущем, нажмите «Запомнить», затем «Сохранить».\n\n/receipt — добавить чек текстом или PDF\n/item — исправить товар в чеке\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/categories — категории бюджета\n/rules — сохранённые правила\n/report — отчёт за период\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
+            "{title} · {date}\n\nДобавить расход — {example}\nПроверьте сумму и категорию. Чтобы применять выбор в будущем, нажмите «Запомнить», затем «Сохранить».\n\n/receipt — добавить чек текстом, фото или PDF\n/item — исправить товар в чеке\n/draft — показать черновик\n/edit Такси 400 — исправить черновик\n/cancel — отменить\n/history — история расходов\n/categories — категории бюджета\n/rules — сохранённые правила\n/report — отчёт за период\n/edit #12 Такси 400 — исправить запись\n/delete 12 — удалить запись"
         );
     } else {
         let Some(message) = msg.message_id.filter(|id| *id > 0) else {
@@ -350,11 +358,31 @@ fn handle(
             message,
             author: user.id,
         };
-        if let manual::Command::Pdf(document, day) = command {
-            let handled: bool=db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM handled_messages WHERE chat_id=?1 AND message_id=?2)",
-                (chat.id,message), |row|row.get(0)
-            ).map_err(|_|Failure::Storage)?;
+        if photos.pending(&source) {
+            match command {
+                manual::Command::Change(crate::expense::Change::Cancel) => {
+                    photos.cancel(&source);
+                    reply.text = "Распознавание фото отменено.".into();
+                    return Ok(Some(reply));
+                }
+                manual::Command::Attachment(..)
+                | manual::Command::Draft(_)
+                | manual::Command::Change(_) => {
+                    reply.text = photo::PENDING.into();
+                    return Ok(Some(reply));
+                }
+                _ => {}
+            }
+        }
+        if let manual::Command::Attachment(document, kind, day) = command {
+            let handled: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM handled_messages
+                     WHERE chat_id = ?1 AND message_id = ?2)",
+                    (chat.id, message),
+                    |row| row.get(0),
+                )
+                .map_err(|_| Failure::Storage)?;
             if handled {
                 return Ok(None);
             }
@@ -363,10 +391,15 @@ fn handle(
                 .is_some()
             {
                 manual::Command::Invalid(
-                    "Сначала завершите /draft или отправьте /cancel. PDF не загружен.",
+                    "Сначала завершите /draft или отправьте /cancel. Файл не загружен.",
                 )
+            } else if kind == media::Kind::Photo {
+                reply.text = photos
+                    .submit(source, reply.thread_id, &document.file_id, day)
+                    .into();
+                return Ok(Some(reply));
             } else {
-                match download(document).and_then(|bytes| pdf::extract(&bytes)) {
+                match download(&document.file_id).and_then(|bytes| media::extract(&bytes, kind)) {
                     Ok(text) => receipts::parse(&text, "PDF", day),
                     Err(reason) => manual::Command::Invalid(reason),
                 }
@@ -399,20 +432,53 @@ fn retry<T>(mut request: impl FnMut() -> Result<T, Failure>) -> Result<T, &'stat
 pub fn poll(config: Config, store: &mut Store) -> Result<(), &'static str> {
     let telegram = Telegram::new(config.token);
     let bot: BotInfo = retry(|| telegram.call("getMe", json!({})))?;
+    thread::scope(|scope| {
+        let (photos, worker) = photo::channel();
+        thread::Builder::new()
+            .name("receipt-ocr".into())
+            .spawn_scoped(scope, || worker.run(|id| telegram.download(id)))
+            .map_err(|_| "Не удалось запустить обработчик фото.")?;
+        poll_updates(&telegram, store, &bot, &config.zone, photos)
+    })
+}
+
+fn poll_updates(
+    telegram: &Telegram,
+    store: &mut Store,
+    bot: &BotInfo,
+    zone: &TimeZone,
+    mut photos: photo::Queue,
+) -> Result<(), &'static str> {
     let mut offset = 0;
     loop {
-        let updates = retry(|| telegram.updates(offset))?;
+        loop {
+            let result = match photos.ready(store, |chat, user| telegram.member(chat, user)) {
+                Ok(Some(reply)) => telegram.send(reply),
+                Ok(None) => break,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {}
+                Err(Failure::Wait(seconds)) => thread::sleep(Duration::from_secs(seconds)),
+                Err(Failure::Token) => return Err("Telegram отклонил токен бота."),
+                Err(_) => {
+                    eprintln!("Не удалось обработать фото или отправить ответ. Проверьте /draft.")
+                }
+            }
+        }
+        let updates = retry(|| telegram.updates(offset, photos.timeout()))?;
         for update in updates {
             let result = if let Some(query) = &update.callback_query {
-                telegram.callback(store, &bot, query)
+                telegram.callback(store, bot, query)
             } else {
                 handle(
                     store,
-                    &config.zone,
-                    &bot,
+                    zone,
+                    bot,
                     &update,
                     |chat, user| telegram.member(chat, user),
-                    |document| telegram.download(document),
+                    |id| telegram.download(id),
+                    &mut photos,
                 )
                 .and_then(|reply| reply.map_or(Ok(()), |reply| telegram.send(reply)))
             };
@@ -438,10 +504,30 @@ pub fn poll(config: Config, store: &mut Store) -> Result<(), &'static str> {
 mod tests {
     mod analytics;
     mod checks;
+    mod photos;
     use super::*;
     use crate::db::tests::TestDir;
 
-    fn no_download(_: &pdf::Document) -> Result<Vec<u8>, &'static str> {
+    fn handle(
+        store: &mut Store,
+        zone: &TimeZone,
+        bot: &BotInfo,
+        update: &Update,
+        is_member: impl FnOnce(i64, i64) -> Result<bool, Failure>,
+        download: impl FnOnce(&str) -> Result<Vec<u8>, &'static str>,
+    ) -> Result<Option<Reply>, Failure> {
+        super::handle(
+            store,
+            zone,
+            bot,
+            update,
+            is_member,
+            download,
+            &mut photo::channel().0,
+        )
+    }
+
+    fn no_download(_: &str) -> Result<Vec<u8>, &'static str> {
         panic!("unexpected download")
     }
 

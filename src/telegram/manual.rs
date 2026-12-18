@@ -19,13 +19,20 @@ const STALE: &str = "Эта кнопка устарела или чернови�
 pub(super) enum Command<'a> {
     Help,
     History(u32),
-    Catalog { rules: bool, page: u32 },
+    Catalog {
+        rules: bool,
+        page: u32,
+    },
     Manage(category::Action<'a>),
     PeriodMenu(jiff::civil::Date),
     Report(Period),
     Draft(usize),
     ShowReceipt(i64, usize),
-    Pdf(&'a super::pdf::Document, Option<String>),
+    Attachment(
+        &'a super::media::Document,
+        super::media::Kind,
+        Option<String>,
+    ),
     Change(Change<'a>),
     Invalid(&'static str),
 }
@@ -51,7 +58,8 @@ pub(super) fn parse<'a>(
     private: bool,
     today: jiff::civil::Date,
 ) -> Option<Command<'a>> {
-    let text = if msg.document.is_some() {
+    let attachment = msg.document.is_some() || !msg.photo.is_empty();
+    let text = if attachment {
         msg.caption.as_deref().unwrap_or("").trim()
     } else {
         msg.text.as_deref()?.trim()
@@ -71,24 +79,25 @@ pub(super) fn parse<'a>(
         Some(_) if first.starts_with('/') => return None,
         _ => first,
     };
-    if let Some(document) = &msg.document {
+    if attachment {
         if name != "/receipt" && (first.starts_with('/') || !(private || reply_to_bot)) {
             return None;
         }
-        if let Err(reason) = document.validate() {
-            return Some(Command::Invalid(reason));
-        }
+        let (document, kind) = match super::media::select(msg.document.as_ref(), &msg.photo) {
+            Ok(selected) => selected,
+            Err(reason) => return Some(Command::Invalid(reason)),
+        };
         let day = if name == "/receipt" && !args.is_empty() {
             let Some(day) = crate::receipt::date(args) else {
                 return Some(Command::Invalid(
-                    "Пример подписи к PDF — /receipt 2026-12-03.",
+                    "Пример подписи к фото или PDF — /receipt 2026-12-03.",
                 ));
             };
             Some(day)
         } else {
             None
         };
-        return Some(Command::Pdf(document, day));
+        return Some(Command::Attachment(document, kind, day));
     }
     let add = |value| {
         Entry::parse(value, &today.to_string()).map_or(Command::Invalid(EXAMPLE), |entry| {
@@ -222,7 +231,7 @@ pub(super) fn render(
             }
         },
         Command::Invalid(reason) => reply.text = reason.into(),
-        Command::Help | Command::Pdf(..) => {}
+        Command::Help | Command::Attachment(..) => {}
     }
     Ok(())
 }

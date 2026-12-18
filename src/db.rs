@@ -142,7 +142,7 @@ impl Store {
         let mut db = connect(&path, new)?;
         let schema = version(&db)?;
         if !new {
-            if !matches!(schema, 1..=4) {
+            if !matches!(schema, 1..=5) {
                 return Err(DATABASE);
             }
             // Verify the identity before applying any migrations to an existing file.
@@ -153,7 +153,7 @@ impl Store {
             )
             .map_err(|_| DATABASE)?;
         }
-        if schema < 4 {
+        if schema < 5 {
             let migration = db.transaction().map_err(|_| DATABASE)?;
             if new {
                 migration
@@ -173,8 +173,13 @@ impl Store {
                     .execute_batch(include_str!("../migrations/003_categories.sql"))
                     .map_err(|_| DATABASE)?;
             }
+            if schema < 4 {
+                migration
+                    .execute_batch(include_str!("../migrations/004_receipts.sql"))
+                    .map_err(|_| DATABASE)?;
+            }
             migration
-                .execute_batch(include_str!("../migrations/004_receipts.sql"))
+                .execute_batch(include_str!("../migrations/005_photos.sql"))
                 .map_err(|_| DATABASE)?;
             migration.commit().map_err(|_| DATABASE)?;
         }
@@ -301,7 +306,7 @@ pub(crate) mod tests {
         drop(old);
         for _ in 0..2 {
             let db = store.budget(-7).unwrap().unwrap();
-            assert_eq!(version(&db).unwrap(), 4);
+            assert_eq!(version(&db).unwrap(), 5);
             assert!(db.table_exists(None, "expenses").unwrap());
             assert!(db.table_exists(None, "drafts").unwrap());
             let created: i64 = db
@@ -345,7 +350,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(old);
         let db = store.budget(7).unwrap().unwrap();
-        assert_eq!(version(&db).unwrap(), 4);
+        assert_eq!(version(&db).unwrap(), 5);
         let draft = crate::expense::draft(&db, 7).unwrap().unwrap();
         assert!(!draft.remember);
         assert_eq!(draft.entry.kopecks, 10000);
@@ -409,7 +414,7 @@ pub(crate) mod tests {
             .budget(1)
             .unwrap()
             .unwrap()
-            .execute_batch("PRAGMA user_version = 5")
+            .execute_batch("PRAGMA user_version = 6")
             .unwrap();
         assert!(store.budget(1).is_err());
         store
